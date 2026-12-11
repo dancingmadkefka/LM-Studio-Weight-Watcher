@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import time
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -163,14 +165,48 @@ def _sanitize_update_summary(value: object, *, active: bool) -> dict[str, Any] |
     return summary
 
 
+def _preserve_corrupt_state(path: Path) -> Path | None:
+    """Move an unreadable state file aside so its contents can be recovered.
+
+    Returns the preserved path, or None when the file could not be moved (in
+    which case the caller must not delete or overwrite it until a later save).
+    """
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = path.with_name(f"{path.name}.corrupt-{timestamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.corrupt-{timestamp}-{counter}")
+        counter += 1
+    try:
+        os.replace(path, candidate)
+    except OSError:
+        return None
+    return candidate
+
+
 def load_state(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return blank_state()
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return blank_state()
+    except (OSError, json.JSONDecodeError) as exc:
+        # Never silently throw away alerts, snoozes, acknowledgements or
+        # active-update recovery metadata: keep the unreadable file next to
+        # the state file and surface the problem through last_error, which the
+        # watcher already shows as a banner.
+        preserved = _preserve_corrupt_state(path) if isinstance(exc, json.JSONDecodeError) else None
+        state = blank_state()
+        if preserved is not None:
+            state["last_error"] = (
+                f"State file was unreadable and has been preserved as {preserved.name}; "
+                "starting with a blank state."
+            )
+        else:
+            state["last_error"] = (
+                f"State file could not be read ({exc}); starting with a blank state."
+            )
+        return state
 
     state = migrate_state(payload if isinstance(payload, dict) else {})
     if not isinstance(state.get("alerts"), dict):
@@ -234,8 +270,35 @@ def migrate_state(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
+    """Write state atomically so a crash cannot leave a truncated file.
+
+    Same approach as the updater's manifest writer (spec 10): a unique temp
+    file in the target directory, flushed and fsynced, then os.replace. The
+    old file survives untouched if anything fails, and the temp file is
+    removed.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(state, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 5 or attempt == 4:
+                    raise
+                time.sleep(0.01)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def apply_results(

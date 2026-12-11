@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from lmstudio_alert_state import (
     acknowledge_alerts,
@@ -14,6 +16,7 @@ from lmstudio_alert_state import (
     record_update_finished,
     record_update_progress,
     record_update_started,
+    save_state,
     snooze_alerts,
 )
 from lmstudio_weight_checker import ArtifactResult, CheckResult
@@ -167,6 +170,98 @@ class ReminderTests(unittest.TestCase):
         state = apply_results({}, [make_result()], now_utc=now)
 
         self.assertTrue(reminder_due(state, now_utc=now, reminder_interval=timedelta(minutes=30)))
+
+
+class StatePersistenceTests(unittest.TestCase):
+    def test_saved_state_round_trips_unchanged(self) -> None:
+        now = datetime(2026, 4, 19, tzinfo=timezone.utc)
+        state = apply_results({}, [make_result()], now_utc=now)
+        state = snooze_alerts(state, now_utc=now, hours=2)
+        state = record_update_started(
+            state, job_id="job-1", model_keys=["test-model"],
+            model_names=["Test Model"], total_bytes=10, now_utc=now,
+        )
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            save_state(path, state)
+            reloaded = load_state(path)
+
+        self.assertEqual(reloaded["alerts"]["test-model"]["status"], "snoozed")
+        self.assertEqual(reloaded["active_update"]["job_id"], "job-1")
+        self.assertEqual(reloaded["last_summary"], state["last_summary"])
+        self.assertIsNone(reloaded["last_error"])
+
+    def test_failed_save_leaves_the_old_file_intact(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            save_state(path, {"version": 2, "alerts": {"old": {"status": "pending"}}})
+            before = path.read_bytes()
+
+            with patch(
+                "lmstudio_alert_state.json.dump",
+                side_effect=OSError("disk full"),
+            ):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    save_state(path, {"version": 2, "alerts": {}})
+
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_failed_replace_leaves_the_old_file_intact(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            save_state(path, {"version": 2, "alerts": {}})
+            before = path.read_bytes()
+
+            with patch(
+                "lmstudio_alert_state.os.replace",
+                side_effect=OSError("replace failed"),
+            ):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    save_state(path, {"version": 2, "alerts": {"new": {}}})
+
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_save_leaves_no_temp_file(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            save_state(path, {"version": 2})
+            save_state(path, {"version": 2, "alerts": {}})
+
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_corrupt_state_is_preserved_before_blank_state(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            corrupt = '{"version": 2, "alerts": {"kept": {"status": "snoozed"}}, broken'
+            path.write_text(corrupt, encoding="utf-8")
+
+            state = load_state(path)
+
+            self.assertEqual(state["alerts"], {})
+            self.assertFalse(path.exists())
+            preserved = list(path.parent.glob("state.json.corrupt-*"))
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(encoding="utf-8"), corrupt)
+            self.assertIn(preserved[0].name, state["last_error"])
+
+    def test_corrupt_state_preserved_files_get_unique_names(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            for _ in range(2):
+                path.write_text('{"broken', encoding="utf-8")
+                load_state(path)
+
+            preserved = list(path.parent.glob("state.json.corrupt-*"))
+            self.assertEqual(len(preserved), 2)
+
+    def test_missing_state_returns_blank_state_without_error(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            state = load_state(Path(tmpdir) / "state.json")
+
+        self.assertEqual(state["alerts"], {})
+        self.assertIsNone(state["last_error"])
 
 
 class StateMigrationTests(unittest.TestCase):

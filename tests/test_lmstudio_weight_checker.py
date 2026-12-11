@@ -837,19 +837,37 @@ class RemovalProofTests(unittest.TestCase):
         self.assertIsNone(result.matched_remote_file)
 
     def test_flat_scan_bound_is_unresolved(self):
-        # More directories than the walk may visit: the name could hide in the
-        # unvisited ones, so absence is not proven.
+        # More nested directories than the walk may visit: the name could hide
+        # in the unvisited ones, so absence is not proven.
         from lmstudio_weight_checker import _FLAT_SEARCH_MAX_DIRECTORIES
 
-        root = {
-            f"dir{index}": self._directory(f"dir{index}")
-            for index in range(_FLAT_SEARCH_MAX_DIRECTORIES + 5)
+        count = _FLAT_SEARCH_MAX_DIRECTORIES + 5
+        trees = {
+            "": {"quants": self._directory("quants")},
+            "quants": {
+                f"quants/dir{index}": self._directory(f"quants/dir{index}")
+                for index in range(count)
+            },
         }
-        trees = {"": root}
-        for index in range(_FLAT_SEARCH_MAX_DIRECTORIES + 5):
-            trees[f"dir{index}"] = {}
+        for index in range(count):
+            trees[f"quants/dir{index}"] = {}
         result, _ = self._check(trees)
         self.assertEqual(result.status, "unresolved")
+
+    def test_flat_scan_lists_every_first_level_folder_despite_bound(self):
+        # The first-level scan predates the bound and must not lose a match in
+        # a repository with many top-level folders.
+        from lmstudio_weight_checker import _FLAT_SEARCH_MAX_DIRECTORIES
+
+        count = _FLAT_SEARCH_MAX_DIRECTORIES + 5
+        last = f"dir{count - 1}/Model-Q4_K_M.gguf"
+        trees = {"": {f"dir{index}": self._directory(f"dir{index}") for index in range(count)}}
+        for index in range(count):
+            trees[f"dir{index}"] = {}
+        trees[f"dir{count - 1}"] = {last: self._file(last)}
+        result, _ = self._check(trees)
+        self.assertEqual(result.status, "up-to-date")
+        self.assertEqual(result.matched_remote_file, last)
 
     def test_flat_scan_truly_absent_is_still_removed(self):
         result, _ = self._check({

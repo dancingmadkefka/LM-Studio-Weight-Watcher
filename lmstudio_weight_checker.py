@@ -21,8 +21,9 @@ DEFAULT_TIMEOUT_SECONDS = 30
 HASH_CHUNK_SIZE = 8 * 1024 * 1024
 HF_API_ROOT = "https://huggingface.co/api/models"
 _REVISION_CACHE_KEY = "\0default-revision"
-# Bounds for the flat-name fallback search so a huge repository cannot turn one
-# artifact check into unbounded tree requests. Hitting either is "unconfirmed".
+# Bounds for the flat-name fallback search below the first-level folders, so a
+# huge repository cannot turn one artifact check into unbounded tree requests.
+# Hitting either is "unconfirmed".
 _FLAT_SEARCH_MAX_DIRECTORIES = 64
 _FLAT_SEARCH_MAX_DEPTH = 8
 _ACTIVE_TREE_CACHE: ContextVar[dict[tuple[str, str], dict[str, Any]] | None] = ContextVar(
@@ -748,10 +749,12 @@ def get_remote_file_metadata(
     visited = 0
     bound_hit = False
     while pending:
-        if visited >= _FLAT_SEARCH_MAX_DIRECTORIES:
+        parent = pending.pop(0)
+        # First-level folders are always listed, as before the walk went
+        # deeper; the bound only limits folders below them.
+        if "/" in parent and visited >= _FLAT_SEARCH_MAX_DIRECTORIES:
             bound_hit = True
             break
-        parent = pending.pop(0)
         if parent and not fetch_into_cache(parent):
             had_error = True
             continue

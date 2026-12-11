@@ -21,6 +21,10 @@ DEFAULT_TIMEOUT_SECONDS = 30
 HASH_CHUNK_SIZE = 8 * 1024 * 1024
 HF_API_ROOT = "https://huggingface.co/api/models"
 _REVISION_CACHE_KEY = "\0default-revision"
+# Bounds for the flat-name fallback search so a huge repository cannot turn one
+# artifact check into unbounded tree requests. Hitting either is "unconfirmed".
+_FLAT_SEARCH_MAX_DIRECTORIES = 64
+_FLAT_SEARCH_MAX_DEPTH = 8
 _ACTIVE_TREE_CACHE: ContextVar[dict[tuple[str, str], dict[str, Any]] | None] = ContextVar(
     "active_tree_cache", default=None
 )
@@ -654,9 +658,9 @@ def get_remote_file_metadata(
     # The second item is the repository path of the entry returned. It is None
     # when the file sits exactly at ``remote_file``. It is the full path when
     # that name is absent where it should be and the flat search below finds
-    # the same name in a first-level folder. LM Studio stores such downloads
-    # under the flat name, and Hugging Face answers 404 to it, so an update has
-    # to download from the path returned here.
+    # the same name in a repository folder, at any depth. LM Studio stores such
+    # downloads under the flat name, and Hugging Face answers 404 to it, so an
+    # update has to download from the path returned here.
     had_error = False
     repo_confirmed_gone = False
     revision_error: DefaultRevisionError | None = None
@@ -733,19 +737,41 @@ def get_remote_file_metadata(
                 return file_entry, None
             confirmed_absent = True
 
-    # If still not found, try a flat search of the entire repo (first level folders)
-    # This helps when the file is in a folder like 'IQ4_XS' but the path is flat.
-    bare_name = remote_file.rsplit("/", 1)[-1] if "/" in remote_file else remote_file
-    for entry in tree_cache[(repo, "")].values():
-        if isinstance(entry, dict) and entry.get("type") == "directory":
-            dir_name = entry["path"]
-            dir_key = (repo, dir_name)
-            if not fetch_into_cache(dir_name):
-                had_error = True
+    # If still not found, try a flat search of the entire repo. LM Studio saves
+    # a repository file under its flat name, so the name may live in any folder
+    # at any depth ('IQ4_XS/', 'quants/sub/'). Walk breadth-first with a bound,
+    # and never guess: a failed fetch, an ambiguous match or a walk that hits
+    # the bound all mean "unconfirmed", not "removed".
+    bare_name = remote_file.rsplit("/", 1)[-1]
+    matches: list[str] = []
+    pending = [""]
+    visited = 0
+    bound_hit = False
+    while pending:
+        if visited >= _FLAT_SEARCH_MAX_DIRECTORIES:
+            bound_hit = True
+            break
+        parent = pending.pop(0)
+        if parent and not fetch_into_cache(parent):
+            had_error = True
+            continue
+        visited += 1
+        for entry_path, entry in tree_cache[(repo, parent)].items():
+            if not isinstance(entry_path, str) or not isinstance(entry, dict):
                 continue
-            file_entry = tree_cache[dir_key].get(f"{dir_name}/{bare_name}")
-            if file_entry:
-                return file_entry, f"{dir_name}/{bare_name}"
+            if entry.get("type") == "directory":
+                if entry_path.count("/") + 1 >= _FLAT_SEARCH_MAX_DEPTH:
+                    # Too deep to list: the name could be below it.
+                    bound_hit = True
+                    continue
+                pending.append(entry_path)
+            elif entry_path.rsplit("/", 1)[-1] == bare_name:
+                matches.append(entry_path)
+    if len(matches) == 1:
+        matched_path = matches[0]
+        return tree_cache[(repo, matched_path.rsplit("/", 1)[0])][matched_path], matched_path
+    if len(matches) > 1 or bound_hit:
+        had_error = True
 
     if repo_confirmed_gone:
         raise RemoteFileMissing(f"Repository removed on Hugging Face: {repo}")

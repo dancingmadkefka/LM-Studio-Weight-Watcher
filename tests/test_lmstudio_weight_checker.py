@@ -791,6 +791,81 @@ class RemovalProofTests(unittest.TestCase):
         })
         self.assertEqual(result.status, "up-to-date")
 
+    def test_flat_scan_finds_file_two_levels_deep(self):
+        # LM Studio stores quants/sub/model.gguf flat; huggingface 404s the flat
+        # name. The entry must resolve, not be reported as removed.
+        nested = "quants/sub/Model-Q4_K_M.gguf"
+        result, calls = self._check({
+            "": {"quants": self._directory("quants")},
+            "quants": {"quants/sub": self._directory("quants/sub")},
+            "quants/sub": {nested: self._file(nested)},
+        })
+        self.assertEqual(result.status, "up-to-date")
+        self.assertEqual(result.matched_remote_file, nested)
+        self.assertIn("quants/sub", calls)
+
+    def test_flat_scan_finds_file_three_levels_deep(self):
+        nested = "quants/sub/deeper/Model-Q4_K_M.gguf"
+        result, _ = self._check({
+            "": {"quants": self._directory("quants")},
+            "quants": {"quants/sub": self._directory("quants/sub")},
+            "quants/sub": {"quants/sub/deeper": self._directory("quants/sub/deeper")},
+            "quants/sub/deeper": {nested: self._file(nested)},
+        })
+        self.assertEqual(result.status, "up-to-date")
+        self.assertEqual(result.matched_remote_file, nested)
+
+    def test_failed_nested_flat_scan_is_unresolved_not_removed(self):
+        result, _ = self._check({
+            "": {"quants": self._directory("quants")},
+            "quants": {"quants/sub": self._directory("quants/sub")},
+            "quants/sub": CheckerError("timeout"),
+        })
+        self.assertEqual(result.status, "unresolved")
+        self.assertIn("could not confirm remote status", result.message)
+        self.assertNotIn("removed from Hugging Face", result.message)
+
+    def test_ambiguous_flat_scan_match_is_unresolved(self):
+        first = "a/Model-Q4_K_M.gguf"
+        second = "b/Model-Q4_K_M.gguf"
+        result, _ = self._check({
+            "": {"a": self._directory("a"), "b": self._directory("b")},
+            "a": {first: self._file(first)},
+            "b": {second: self._file(second)},
+        })
+        self.assertEqual(result.status, "unresolved")
+        self.assertIsNone(result.matched_remote_file)
+
+    def test_flat_scan_bound_is_unresolved(self):
+        # More directories than the walk may visit: the name could hide in the
+        # unvisited ones, so absence is not proven.
+        from lmstudio_weight_checker import _FLAT_SEARCH_MAX_DIRECTORIES
+
+        root = {
+            f"dir{index}": self._directory(f"dir{index}")
+            for index in range(_FLAT_SEARCH_MAX_DIRECTORIES + 5)
+        }
+        trees = {"": root}
+        for index in range(_FLAT_SEARCH_MAX_DIRECTORIES + 5):
+            trees[f"dir{index}"] = {}
+        result, _ = self._check(trees)
+        self.assertEqual(result.status, "unresolved")
+
+    def test_flat_scan_truly_absent_is_still_removed(self):
+        result, _ = self._check({
+            "": {"quants": self._directory("quants")},
+            "quants": {"quants/sub": self._directory("quants/sub")},
+            "quants/sub": {"quants/sub/other.gguf": self._file("quants/sub/other.gguf")},
+        })
+        self.assertEqual(result.status, "removed-remote")
+
+    def test_flat_scan_empty_folder_is_removed(self):
+        result, _ = self._check({
+            "": {"quants": self._directory("quants")},
+            "quants": {},
+        })
+        self.assertEqual(result.status, "removed-remote")
+
     def test_no_suggestions_when_absence_unconfirmed(self):
         result, _ = self._check({
             "": {"quants": self._directory("quants")},

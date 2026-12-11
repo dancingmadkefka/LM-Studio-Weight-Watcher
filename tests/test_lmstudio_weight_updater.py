@@ -251,6 +251,24 @@ class PlanTests(unittest.TestCase):
                     self.assertEqual(artifact.staged_path, artifact.download_dir / "UD-Q4_K_XL" / destination.name)
                     self.assertEqual(artifact.destination.resolve(), destination.resolve())
 
+    def test_plan_downloads_deeply_nested_matched_path_into_flat_destination(self) -> None:
+        # A match two or more folders deep must flow through the same way as a
+        # first-level one: download from the nested entry, install flat.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            result, destination = flat_name_folder_result(root, folder="quants/sub")
+            matched = f"quants/sub/{destination.name}"
+
+            plan = build_update_plan([result], models_root=root, safety_reserve_bytes=0)
+            artifact = plan.artifacts[0]
+
+            self.assertEqual(artifact.remote_file, matched)
+            self.assertEqual(
+                artifact.staged_path,
+                artifact.download_dir / "quants" / "sub" / destination.name,
+            )
+            self.assertEqual(artifact.destination.resolve(), destination.resolve())
+
     def test_plan_ignores_matched_path_that_names_another_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "models"

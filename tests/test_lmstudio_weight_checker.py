@@ -251,6 +251,14 @@ class CompareArtifactTests(unittest.TestCase):
         # entry=None means "remote no longer has this file".
         return {(self.REPO, ""): {} if entry is None else {remote_file: entry}}
 
+    def _folder_tree(self, folder: str, remote_file: str, entry: dict) -> dict:
+        # LM Studio stores files from a repository folder under a flat name,
+        # so the repository root lists the folder and not the file itself.
+        return {
+            (self.REPO, ""): {folder: {"type": "directory", "path": folder}},
+            (self.REPO, folder): {f"{folder}/{remote_file}": entry},
+        }
+
     def test_matching_blob_is_up_to_date(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             f = Path(tmpdir) / "test.gguf"
@@ -265,6 +273,7 @@ class CompareArtifactTests(unittest.TestCase):
         self.assertEqual(result.status, "up-to-date")
         self.assertEqual(result.remote_oid, digest)
         self.assertEqual(result.local_oid, digest)
+        self.assertIsNone(result.matched_remote_file)
 
     def test_mismatched_blob_flags_update(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -303,6 +312,41 @@ class CompareArtifactTests(unittest.TestCase):
         self.assertIsNone(result.local_oid)
         self.assertEqual(hash_cache, {})
 
+    def test_file_in_repo_folder_reports_matched_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            f = Path(tmpdir) / "test.gguf"
+            f.write_bytes(b"weights-bytes")
+            entry = remote_entry(oid="0" * 64, size=len(b"weights-bytes"))
+            tree = self._folder_tree("UD-Q4_K_XL", "test.gguf", entry)
+
+            result = compare_artifact(
+                self._artifact(f), timeout_seconds=5, tree_cache=tree, hash_cache={}
+            )
+
+        self.assertEqual(result.status, "update-available")
+        # The identity stays the local name. The updater must download the
+        # entry that was compared, which lives in the repository folder.
+        self.assertEqual(result.remote_file, "test.gguf")
+        self.assertEqual(result.matched_remote_file, "UD-Q4_K_XL/test.gguf")
+
+    def test_missing_local_file_in_repo_folder_reports_matched_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing = Path(tmpdir) / "test-00002-of-00002.gguf"
+            entry = remote_entry(oid="1" * 64, size=4096)
+            tree = self._folder_tree("UD-Q4_K_XL", "test-00002-of-00002.gguf", entry)
+
+            result = compare_artifact(
+                self._artifact(
+                    missing, remote_file="test-00002-of-00002.gguf",
+                    label="weights (shard 2/2)",
+                ),
+                timeout_seconds=5, tree_cache=tree, hash_cache={},
+            )
+
+        self.assertEqual(result.status, "missing-local")
+        self.assertEqual(result.remote_file, "test-00002-of-00002.gguf")
+        self.assertEqual(result.matched_remote_file, "UD-Q4_K_XL/test-00002-of-00002.gguf")
+
     def test_remote_file_removed_with_local_copy_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             f = Path(tmpdir) / "test.gguf"
@@ -314,6 +358,7 @@ class CompareArtifactTests(unittest.TestCase):
             )
 
         self.assertEqual(result.status, "removed-remote")
+        self.assertIsNone(result.matched_remote_file)
 
     def test_removed_weight_suggests_same_family_quants(self) -> None:
         # When the exact quant is deleted upstream but the repo still publishes

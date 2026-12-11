@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -96,6 +97,25 @@ def check_result(
         last_commit_title="test update",
         artifacts=artifacts,
     )
+
+
+def flat_name_folder_result(root: Path, *, folder: str = "UD-Q4_K_XL"):
+    """A shard LM Studio stores flat while the repository keeps it in a folder."""
+    destination = (
+        root / "unsloth" / "Qwen4-35B-A3B-GGUF"
+        / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(b"old")
+    changed = artifact_result(
+        destination=destination, remote_file=destination.name, content=b"new"
+    )
+    changed.matched_remote_file = f"{folder}/{destination.name}"
+    result = check_result(
+        key="model", name="Model", repo="unsloth/Qwen4-35B-A3B-GGUF",
+        artifacts=[changed],
+    )
+    return result, destination
 
 
 class FakeDownloader:
@@ -213,6 +233,37 @@ class PlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 plan.staging_root.relative_to(root)
             self.assertEqual(plan.staging_root.parent, root.parent)
+
+    def test_plan_downloads_matched_folder_path_into_flat_destination(self) -> None:
+        # The checker records the entry it compared. The plan must download
+        # from that entry and still install at LM Studio's flat local path,
+        # from a fresh result and from the alert dict the tray stores.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            result, destination = flat_name_folder_result(root)
+            matched = f"UD-Q4_K_XL/{destination.name}"
+
+            for shape in (result, asdict(result)):
+                with self.subTest(shape=type(shape).__name__):
+                    plan = build_update_plan([shape], models_root=root, safety_reserve_bytes=0)
+                    artifact = plan.artifacts[0]
+                    self.assertEqual(artifact.remote_file, matched)
+                    self.assertEqual(artifact.staged_path, artifact.download_dir / "UD-Q4_K_XL" / destination.name)
+                    self.assertEqual(artifact.destination.resolve(), destination.resolve())
+
+    def test_plan_ignores_matched_path_that_names_another_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            destination = root / "org" / "repo" / "model.gguf"
+            destination.parent.mkdir(parents=True)
+            destination.write_bytes(b"old")
+            changed = artifact_result(destination=destination, remote_file="model.gguf", content=b"new")
+            changed.matched_remote_file = "UD-Q4_K_XL/other.gguf"
+            result = check_result(key="model", name="Model", repo="org/repo", artifacts=[changed])
+
+            plan = build_update_plan([result], models_root=root, safety_reserve_bytes=0)
+
+            self.assertEqual(plan.artifacts[0].remote_file, "model.gguf")
 
     def test_plan_deduplicates_shared_destination(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -877,6 +928,52 @@ class ExecutionTests(unittest.TestCase):
             self.assertTrue(cache.is_relative_to(plan.staging_root))
             self.assertTrue(cache.is_relative_to(artifact.download_dir))
             self.assertNotEqual(cache, Path.home() / ".cache" / "huggingface" / "hub")
+
+    def test_downloader_requests_the_folder_path_for_a_flat_local_name(self) -> None:
+        # Hugging Face answers 404 to the flat name. The request must carry the
+        # folder path, and the nested path hf_hub_download returns is the
+        # staging file the plan expects.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            result, destination = flat_name_folder_result(root)
+            plan = build_update_plan([result], models_root=root, safety_reserve_bytes=0)
+            artifact = plan.artifacts[0]
+            seen = {}
+
+            def fake_download(**kwargs):
+                seen.update(kwargs)
+                # hf_hub_download keeps the repository subfolder inside local_dir.
+                target = Path(kwargs["local_dir"]) / kwargs["filename"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"new")
+                return str(target)
+
+            with patch("huggingface_hub.hf_hub_download", side_effect=fake_download):
+                returned = HuggingFaceDownloader().download(
+                    artifact, cancellation=CancellationToken(),
+                    progress=lambda _done, _total: None,
+                )
+
+            self.assertEqual(seen["repo_id"], "unsloth/Qwen4-35B-A3B-GGUF")
+            self.assertEqual(seen["filename"], f"UD-Q4_K_XL/{destination.name}")
+            self.assertEqual(returned, artifact.staged_path)
+            self.assertEqual(artifact.staged_path.read_bytes(), b"new")
+
+    def test_update_from_folder_entry_installs_at_the_flat_local_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            result, destination = flat_name_folder_result(root)
+            plan = build_update_plan([result], models_root=root, safety_reserve_bytes=0)
+            downloader = FakeDownloader({f"UD-Q4_K_XL/{destination.name}": b"new"})
+
+            outcome = UpdateExecutor(plan, downloader=downloader).execute(
+                post_install_validator=lambda _plan: None
+            )
+
+            self.assertTrue(outcome.success)
+            self.assertEqual(downloader.calls, [f"UD-Q4_K_XL/{destination.name}"])
+            self.assertEqual(destination.read_bytes(), b"new")
+            self.assertFalse((destination.parent / "UD-Q4_K_XL").exists())
 
     def test_downloader_uses_local_dir_and_no_force(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

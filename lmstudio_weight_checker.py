@@ -152,6 +152,10 @@ class ArtifactResult:
     last_commit_date_utc: str | None
     message: str
     suggestions: list[str] | None = None
+    # The entry that was actually compared, when the local name is flat but
+    # Hugging Face keeps the file in a folder ("UD-Q4_K_XL/x.gguf"). None when
+    # that entry is remote_file itself. An update downloads from this path.
+    matched_remote_file: str | None = None
 
 
 @dataclass
@@ -639,14 +643,20 @@ def get_remote_file_metadata(
     *,
     timeout_seconds: int,
     tree_cache: dict[tuple[str, str], dict[str, Any]],
-) -> dict[str, Any]:
-    """Resolve a file's remote metadata, distinguishing absence from errors.
+) -> tuple[dict[str, Any], str | None]:
+    """Resolve a file's remote metadata and the path it was found at.
 
     Raises ``RemoteFileMissing`` only when the file is confirmed absent (the
     repo 404s, or the file is missing from trees we successfully listed).
     Raises ``CheckerError`` when a request failed transiently, so the caller
     can avoid mistaking a network/auth failure for a removal.
     """
+    # The second item is the repository path of the entry returned. It is None
+    # when the file sits exactly at ``remote_file``. It is the full path when
+    # that name is absent where it should be and the flat search below finds
+    # the same name in a first-level folder. LM Studio stores such downloads
+    # under the flat name, and Hugging Face answers 404 to it, so an update has
+    # to download from the path returned here.
     had_error = False
     repo_confirmed_gone = False
     revision_error: DefaultRevisionError | None = None
@@ -720,7 +730,7 @@ def get_remote_file_metadata(
         else:
             file_entry = tree_cache[(repo, parent)].get(remote_file)
             if file_entry:
-                return file_entry
+                return file_entry, None
             confirmed_absent = True
 
     # If still not found, try a flat search of the entire repo (first level folders)
@@ -735,7 +745,7 @@ def get_remote_file_metadata(
                 continue
             file_entry = tree_cache[dir_key].get(f"{dir_name}/{bare_name}")
             if file_entry:
-                return file_entry
+                return file_entry, f"{dir_name}/{bare_name}"
 
     if repo_confirmed_gone:
         raise RemoteFileMissing(f"Repository removed on Hugging Face: {repo}")
@@ -873,6 +883,7 @@ def compare_artifact(
     last_commit_date: str | None = None
     remote_size: int | None = None
     remote_oid: str | None = None
+    matched_remote_file: str | None = None
 
     def result(status: str, *, local_size: int | None, local_oid: str | None,
               local_path: str | None, message: str,
@@ -891,6 +902,7 @@ def compare_artifact(
             last_commit_date_utc=last_commit_date,
             message=message,
             suggestions=suggestions,
+            matched_remote_file=matched_remote_file,
         )
 
     local_exists = artifact.local_path.is_file()
@@ -898,7 +910,7 @@ def compare_artifact(
     local_path_str = str(artifact.local_path) if local_exists else None
 
     try:
-        remote = get_remote_file_metadata(
+        remote, matched_remote_file = get_remote_file_metadata(
             artifact.remote_repo,
             artifact.remote_file,
             timeout_seconds=timeout_seconds,
@@ -906,6 +918,7 @@ def compare_artifact(
         )
     except RemoteFileMissing:
         remote = None
+        matched_remote_file = None
     except DefaultRevisionError as exc:
         return result(
             "unresolved",

@@ -92,6 +92,10 @@ For a normal update, `--json` prints the result as JSON instead of a status line
    files are left in place and reported.
 6. Cleanup only deletes files recorded as updater backups or staging files.
 
+LM Studio saves a file that the repository keeps in a folder under its plain
+name. The update downloads that file from its upstream folder and installs it
+at the plain local path.
+
 `huggingface_hub` is required for downloads. `hf_xet` is recommended for speed;
 when it is missing or disabled, the updater reports once per job that downloads
 will use the slower HTTP path and continues the update.

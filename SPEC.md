@@ -34,6 +34,11 @@ deduplicate shared artifacts by normalized destination plus remote OID. Conflict
 remote identities for one destination MUST reject the plan. Disk-space calculation
 MUST account for resumable staged bytes and retain a safety reserve.
 
+The checker records the repository entry it compared. When a flat local name
+matches a file that lives in a repository folder, a plan MUST download from that
+recorded entry and keep the flat local path as the destination, because the flat
+name does not exist upstream.
+
 ## 4. Download, verification, and recovery
 
 Use `huggingface_hub` and `hf_xet` for accelerated, resumable downloads. Staging is

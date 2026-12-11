@@ -212,6 +212,25 @@ def _value(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+def _remote_file_to_download(artifact: Any) -> str:
+    """Repository path to download for one checker artifact.
+
+    LM Studio stores a file from a repository folder under its flat name, and
+    Hugging Face answers 404 to that name. The checker records the entry it
+    actually compared in ``matched_remote_file``. Download from it only when it
+    is the same file name inside a folder; anything else keeps ``remote_file``.
+    """
+    remote_file = str(_value(artifact, "remote_file", ""))
+    matched = _value(artifact, "matched_remote_file", None)
+    if (
+        isinstance(matched, str)
+        and "/" in matched
+        and PurePosixPath(matched).name == PurePosixPath(remote_file).name
+    ):
+        return matched
+    return remote_file
+
+
 def _safe_resolve(path: Path) -> Path:
     return path.expanduser().resolve(strict=False)
 
@@ -392,7 +411,7 @@ def build_update_plan(
                 continue
             found = True
             local_path = _value(artifact, "local_path")
-            remote_file_raw = str(_value(artifact, "remote_file", ""))
+            remote_file_raw = _remote_file_to_download(artifact)
             remote_size = _value(artifact, "remote_size")
             remote_oid = str(_value(artifact, "remote_oid", "")).lower()
             label = str(_value(artifact, "label", remote_file_raw))

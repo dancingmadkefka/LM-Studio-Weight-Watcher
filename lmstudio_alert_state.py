@@ -17,6 +17,15 @@ DEFAULT_SNOOZE_HOURS = 4
 APP_NAME = "LM Studio Weight Watcher"
 LEGACY_APP_NAME = "LM Studio Weight Updater"
 
+# In-memory-only marker for state derived from a failed read. It is never
+# written to disk: save_state refuses to replace the unreadable file while it
+# is present, so the alerts, snoozes, acknowledgements and active_update record
+# on disk cannot be lost to a blank state.
+_STATE_UNREADABLE = "_state_file_unreadable"
+_READ_ATTEMPTS = 3
+_READ_RETRY_SECONDS = 0.05
+_SAVE_PAUSED_NOTE = "Not saving until the state file can be read again."
+
 ALERT_STRING_FIELDS = (
     "publisher",
     "local_path",
@@ -184,12 +193,33 @@ def _preserve_corrupt_state(path: Path) -> Path | None:
     return candidate
 
 
+def _read_state_text(path: Path) -> str:
+    """Read the state file, retrying briefly while another process holds it.
+
+    Antivirus, backup software or another watcher instance can lock the file
+    for a moment. A missing file is not retried: it is a normal first-run case.
+    """
+    for attempt in range(_READ_ATTEMPTS):
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if attempt == _READ_ATTEMPTS - 1:
+                raise
+            time.sleep(_READ_RETRY_SECONDS)
+    raise AssertionError("unreachable")
+
+
 def load_state(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return blank_state()
 
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(_read_state_text(path))
+    except FileNotFoundError:
+        # The file disappeared between the existence check and the read.
+        return blank_state()
     except (OSError, json.JSONDecodeError) as exc:
         # Never silently throw away alerts, snoozes, acknowledgements or
         # active-update recovery metadata: keep the unreadable file next to
@@ -203,6 +233,11 @@ def load_state(path: Path) -> dict[str, Any]:
                 "starting with a blank state."
             )
         else:
+            if isinstance(exc, OSError):
+                # The file is intact on disk but could not be read (locked by
+                # antivirus/backup/another process, or permission denied).
+                # Mark the blank state so save_state refuses to overwrite it.
+                state[_STATE_UNREADABLE] = True
             state["last_error"] = (
                 f"State file could not be read ({exc}); starting with a blank state."
             )
@@ -269,14 +304,33 @@ def migrate_state(payload: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
-def save_state(path: Path, state: dict[str, Any]) -> None:
+def save_state(path: Path, state: dict[str, Any]) -> bool:
     """Write state atomically so a crash cannot leave a truncated file.
 
     Same approach as the updater's manifest writer (spec 10): a unique temp
     file in the target directory, flushed and fsynced, then os.replace. The
     old file survives untouched if anything fails, and the temp file is
     removed.
+
+    Returns False, without touching the file, when *state* came from a failed
+    read. The file on disk is intact but unreadable, and replacing it with the
+    blank in-memory state would discard every alert, snooze, acknowledgement
+    and the active_update recovery record. A later successful load_state
+    returns a state without the marker, so saves resume normally.
     """
+    if isinstance(state, dict) and state.get(_STATE_UNREADABLE):
+        reason = state.get("last_error")
+        if not isinstance(reason, str) or not reason:
+            reason = "State file could not be read."
+        if _SAVE_PAUSED_NOTE not in reason:
+            state["last_error"] = f"{reason} {_SAVE_PAUSED_NOTE}"
+        return False
+
+    # Defensive: the marker is in-memory only and must never reach disk.
+    payload = state
+    if isinstance(state, dict) and _STATE_UNREADABLE in state:
+        payload = {key: value for key, value in state.items() if key != _STATE_UNREADABLE}
+
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
     try:
@@ -285,7 +339,7 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
             prefix=f".{path.name}.", suffix=".tmp", delete=False,
         ) as handle:
             temporary = Path(handle.name)
-            json.dump(state, handle, indent=2)
+            json.dump(payload, handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
         for attempt in range(5):
@@ -299,6 +353,7 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+    return True
 
 
 def apply_results(

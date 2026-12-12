@@ -19,6 +19,7 @@ from lmstudio_alert_state import (
     acknowledge_alerts,
     load_state,
     restore_alerts,
+    save_state,
     set_alert_statuses,
     snooze_alerts,
 )
@@ -39,6 +40,7 @@ from lmstudio_weight_watcher import (
     main,
     probe_dependencies,
     remote_file_basename,
+    run_once,
     split_remote_repo,
 )
 from lmstudio_weight_updater import CancellationToken, InstallError, ProgressEvent, RecoveryAction, UpdatePlan
@@ -470,6 +472,49 @@ class WatcherLifecycleTests(unittest.TestCase):
         app.status_var.set.assert_not_called()
         app.maybe_raise_pending_window.assert_called_once_with(force=False)
         save_state.assert_not_called()
+
+    def test_finish_check_does_not_overwrite_unreadable_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            save_state(path, {"version": 2, "alerts": {"kept": {"status": "snoozed"}}})
+            before = path.read_bytes()
+            app = self.make_app()
+            app.state_path = path
+            with patch.object(Path, "read_text", side_effect=OSError("file is locked")), \
+                    patch("lmstudio_alert_state.time.sleep"):
+                app.state = load_state(path)
+
+            app.finish_check(
+                CheckOutcome(Path("models"), [], None, datetime.now(timezone.utc)),
+                reschedule=False,
+            )
+
+            self.assertEqual(path.read_bytes(), before)
+            self.assertIn("could not be read", app.state["last_error"])
+            self.assertIn("Not saving", app.state["last_error"])
+
+    def test_run_once_reports_skipped_state_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            save_state(path, {"version": 2, "alerts": {"kept": {"status": "snoozed"}}})
+            before = path.read_bytes()
+            outcome = CheckOutcome(Path("models"), [], None, datetime.now(timezone.utc))
+            errors = io.StringIO()
+            with patch.object(Path, "read_text", side_effect=OSError("file is locked")), \
+                    patch("lmstudio_alert_state.time.sleep"), \
+                    patch("lmstudio_weight_watcher.perform_check", return_value=outcome), \
+                    contextlib.redirect_stderr(errors), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = run_once(
+                    state_path=path,
+                    models_root_override=None,
+                    timeout_seconds=30,
+                    hash_cache_path=Path(tmpdir) / "hash-cache.json",
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertIn("not saved", errors.getvalue().lower())
 
     def make_plan(self) -> UpdatePlan:
         return UpdatePlan(

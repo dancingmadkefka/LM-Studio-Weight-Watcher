@@ -319,7 +319,7 @@ def run_once(
         now_utc=outcome.generated_at_utc,
         last_error=outcome.error,
     )
-    save_state(state_path, next_state)
+    saved = save_state(state_path, next_state)
 
     pending = len(pending_alerts(next_state, outcome.generated_at_utc))
     unresolved = next_state["last_summary"]["unresolved"]
@@ -329,6 +329,11 @@ def run_once(
         f"Pending alerts: {pending}. "
         f"Unresolved entries: {unresolved}."
     )
+    if not saved:
+        print(
+            f"State not saved: {next_state.get('last_error')}",
+            file=sys.stderr,
+        )
     if outcome.error:
         print(f"Last error: {outcome.error}")
         return 1

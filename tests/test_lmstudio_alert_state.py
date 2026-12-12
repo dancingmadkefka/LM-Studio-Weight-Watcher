@@ -8,8 +8,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from lmstudio_alert_state import (
+    _STATE_UNREADABLE,
     acknowledge_alerts,
     apply_results,
+    blank_state,
     load_state,
     pending_alerts,
     reminder_due,
@@ -262,6 +264,98 @@ class StatePersistenceTests(unittest.TestCase):
 
         self.assertEqual(state["alerts"], {})
         self.assertIsNone(state["last_error"])
+
+
+class UnreadableStateFileTests(unittest.TestCase):
+    """A locked state file must never be replaced by state from a failed read."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "state.json"
+        self.original = (
+            '{"version": 2, "alerts": {"kept": {"status": "snoozed", '
+            '"snoozed_until_utc": "2026-07-18T00:00:00Z"}}, '
+            '"active_update": {"job_id": "job-1"}}'
+        )
+        self.path.write_text(self.original, encoding="utf-8")
+
+    def _load_with_persistent_lock(self) -> dict:
+        with patch.object(Path, "read_text", side_effect=OSError("file is locked")), \
+                patch("lmstudio_alert_state.time.sleep"):
+            return load_state(self.path)
+
+    def test_read_oserror_returns_blank_state_with_error(self) -> None:
+        state = self._load_with_persistent_lock()
+
+        self.assertEqual(state["alerts"], {})
+        self.assertIsNone(state["active_update"])
+        self.assertIn("file is locked", state["last_error"])
+        self.assertTrue(state.get(_STATE_UNREADABLE))
+
+    def test_read_oserror_is_retried_briefly(self) -> None:
+        with patch.object(Path, "read_text", side_effect=OSError("file is locked")), \
+                patch("lmstudio_alert_state.time.sleep") as sleep:
+            load_state(self.path)
+
+        # Three attempts, so two waits between them; the wait is patched out.
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_transient_read_failure_loads_real_data(self) -> None:
+        real_read_text = Path.read_text
+        calls = {"count": 0}
+
+        def flaky_read_text(path: Path, *args, **kwargs) -> str:
+            calls["count"] += 1
+            if calls["count"] < 3:
+                raise OSError("file is locked")
+            return real_read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", flaky_read_text), \
+                patch("lmstudio_alert_state.time.sleep") as sleep:
+            state = load_state(self.path)
+
+        self.assertEqual(state["alerts"]["kept"]["status"], "snoozed")
+        self.assertEqual(state["active_update"]["job_id"], "job-1")
+        self.assertNotIn(_STATE_UNREADABLE, state)
+        self.assertIsNone(state["last_error"])
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_save_after_failed_read_leaves_file_byte_identical(self) -> None:
+        before = self.path.read_bytes()
+        state = self._load_with_persistent_lock()
+        state["alerts"]["new"] = {"status": "pending"}
+
+        saved = save_state(self.path, state)
+
+        self.assertFalse(saved)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual([entry.name for entry in self.path.parent.iterdir()], ["state.json"])
+        self.assertIn(_STATE_UNREADABLE, state)
+        self.assertIn("Not saving", state["last_error"])
+
+    def test_marker_is_never_persisted(self) -> None:
+        state = blank_state()
+        state[_STATE_UNREADABLE] = True
+
+        saved = save_state(self.path, state)
+
+        self.assertFalse(saved)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), self.original)
+
+    def test_later_successful_load_clears_marker_and_saves(self) -> None:
+        failed = self._load_with_persistent_lock()
+        self.assertIn(_STATE_UNREADABLE, failed)
+
+        recovered = load_state(self.path)
+        self.assertNotIn(_STATE_UNREADABLE, recovered)
+        recovered["alerts"]["kept"]["status"] = "acknowledged"
+        saved = save_state(self.path, recovered)
+
+        self.assertTrue(saved)
+        text = self.path.read_text(encoding="utf-8")
+        self.assertNotIn(_STATE_UNREADABLE, text)
+        self.assertEqual(json.loads(text)["alerts"]["kept"]["status"], "acknowledged")
 
 
 class StateMigrationTests(unittest.TestCase):
